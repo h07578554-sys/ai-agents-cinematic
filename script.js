@@ -56,31 +56,38 @@
   }
 
   function prepareWindow(center, direction) {
-    // Discard stale pending requests first, so a fast fling cannot leave current frames
-    // queued behind images that are no longer near the visitor's scroll position.
+    const mobile = window.matchMedia('(max-width: 760px)').matches;
+    const ahead = mobile ? 10 : 22;
+    const behind = mobile ? 4 : 8;
+    const cacheLimit = mobile ? 20 : 36;
+
+    // Drop only requests well outside the active scrub window. Keeping a wider
+    // directional buffer makes fast wheel and touch movement less likely to outrun
+    // image decoding, while still bounding memory on phones.
     for (const [index, entry] of frames) {
-      if (!entry.ready && !entry.failed && Math.abs(index - center) > 12) cancelFrame(index, entry);
+      const offset = (index - center) * direction;
+      if (!entry.ready && !entry.failed && (offset > ahead + 4 || offset < -(behind + 4))) cancelFrame(index, entry);
     }
 
-    // Current and adjacent frames get browser high priority for immediate, smooth scrubbing.
+    // Keep the current frame and the next frame in the playback direction at high
+    // priority. The adjacent frame is also used to blend between scroll positions.
     requestFrame(center, 'high');
-    requestFrame(center + 1, 'high');
+    requestFrame(Math.max(0, Math.min(totalFrames - 1, center + (direction < 0 ? -1 : 1))), 'high');
 
-    // A short nearby window prevents network waits without decoding the full 442-frame set
-    // into memory, which is too costly on many phones.
-    const nearby = [];
-    for (let distance = 2; distance <= 8; distance++) nearby.push(center + direction * distance);
-    for (let distance = 1; distance <= 2; distance++) nearby.push(center - direction * distance);
-    for (const index of nearby) {
-      if (frames.size >= 22) break;
-      requestFrame(index, 'low');
-    }
+    // Fetch a generous run ahead of the user's direction, plus a smaller reverse
+    // buffer so changing direction does not restart the sequence or leave gaps.
+    for (let distance = 1; distance <= ahead; distance++) requestFrame(center + direction * distance, 'low');
+    for (let distance = 1; distance <= behind; distance++) requestFrame(center - direction * distance, 'low');
 
-    if (frames.size > 26) {
+    if (frames.size > cacheLimit) {
       const old = [...frames.entries()]
-        .filter(([index, entry]) => Math.abs(index - center) > 4 && (entry.ready || entry.failed))
-        .sort((a, b) => a[1].usedAt - b[1].usedAt);
-      while (frames.size > 22 && old.length) frames.delete(old.shift()[0]);
+        .filter(([index, entry]) => (index - center) * direction < -behind || (index - center) * direction > ahead)
+        .sort((a, b) => Math.abs(b[0] - center) - Math.abs(a[0] - center) || a[1].usedAt - b[1].usedAt);
+      while (frames.size > cacheLimit && old.length) {
+        const [index, entry] = old.shift();
+        if (!entry.ready && !entry.failed) cancelFrame(index, entry);
+        else frames.delete(index);
+      }
     }
   }
 
@@ -113,6 +120,9 @@
     const position = progress * (totalFrames - 1);
     const index = Math.floor(position);
     const fraction = position - index;
+    // Expose the selected source frame for straightforward deployment verification.
+    canvas.dataset.frame = String(index + 1);
+    canvas.dataset.progress = progress.toFixed(4);
     const direction = index < lastFrameIndex ? -1 : 1;
     lastFrameIndex = index;
 
